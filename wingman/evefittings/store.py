@@ -51,6 +51,19 @@ T = TypeVar("T")
 _sleep = time.sleep
 
 
+def _clock() -> datetime:
+    """The store's wall clock.
+
+    Production default: the real UTC clock. Tests pin it with an autouse
+    fixture (monkeypatching this function) so relative windows like
+    COMPLETED_OPERATION_MAX_AGE cannot silently sweep fixture timestamps
+    into the pruned past as the calendar advances past them (#354 release
+    fix): the fixtures' 2026-09-03 pins crossed the 90-day cutoff on
+    2026-12-02, turning green tests red at unchanged production code.
+    """
+    return datetime.now(UTC)
+
+
 def _iso(value: datetime | None) -> str:
     return "" if value is None else value.astimezone(UTC).isoformat()
 
@@ -1077,7 +1090,7 @@ def _load_health(
 def _read_document(
     path: Path, *, now: datetime | None = None
 ) -> tuple[FittingsState, tuple[str, ...]]:
-    return _from_dict(json.loads(_read_bounded(path)), now or datetime.now(UTC))
+    return _from_dict(json.loads(_read_bounded(path)), now or _clock())
 
 
 def _loaded_document_requires_rewrite(
@@ -1201,7 +1214,7 @@ def load_fittings_with_health(
 ) -> tuple[FittingsState, tuple[str, ...], LoadHealth]:
     """Load local fitting state and report whether cleanup can trust it."""
     path = Path(path)
-    now = datetime.now(UTC)
+    now = _clock()
     try:
         loaded, warnings = _read_document(path, now=now)
     except FileNotFoundError:
@@ -1255,7 +1268,7 @@ def save_fittings(
 ) -> None:
     """Validate and atomically publish fitting state with one sibling backup."""
     _validate_state(state)
-    timestamp = (now or (lambda: datetime.now(UTC)))()
+    timestamp = (now or (lambda: _clock()))()
     document = json.dumps(_to_dict(state, timestamp), indent=2)
     if len(document.encode("utf-8")) > contracts.MAX_STATE_BYTES:
         raise ValueError("Fitting document exceeds the fitting state limit.")

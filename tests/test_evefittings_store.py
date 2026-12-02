@@ -20,6 +20,23 @@ from wingman.evefittings.store import load_fittings, save_fittings
 NOW = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _pinned_store_clock(monkeypatch):
+    """Pin the store's wall clock to NOW.
+
+    The store's save/load bounds default to the real clock; left unpinned
+    they sweep these fixtures' timestamps once the calendar moves more than
+    COMPLETED_OPERATION_MAX_AGE past them (that happened 2026-12-02, 90
+    days after the 2026-09-03 pin, turning green tests red at unchanged
+    production code). Pinning keeps the relative windows the tests are
+    about frozen forever.
+    """
+
+    from wingman.evefittings import store
+
+    monkeypatch.setattr(store, "_clock", lambda: NOW)
+
+
 def remote(*, fitting_id=10, ship_type_id=100, name="Fit", flag="HiSlot0"):
     return validate_remote_snapshot(
         [
@@ -836,26 +853,17 @@ def test_load_health_uses_one_captured_now_for_boundary_normalization(
     )
     save_fittings(path, expected, now=lambda: boundary_now)
 
-    real_datetime = store.datetime
+    calls = {"n": 0}
 
-    class DriftDateTime(real_datetime):
-        calls = 0
+    def drift_clock():
+        calls["n"] += 1
+        return (
+            boundary_now
+            if calls["n"] == 1
+            else boundary_now + timedelta(microseconds=1)
+        )
 
-        @classmethod
-        def now(cls, tz=None):
-            cls.calls += 1
-            value = (
-                boundary_now
-                if cls.calls == 1
-                else boundary_now + timedelta(microseconds=1)
-            )
-            return value if tz is None else value.astimezone(tz)
-
-        @classmethod
-        def fromisoformat(cls, value):
-            return real_datetime.fromisoformat(value)
-
-    monkeypatch.setattr(store, "datetime", DriftDateTime)
+    monkeypatch.setattr(store, "_clock", drift_clock)
 
     loaded, warnings, health = store.load_fittings_with_health(path)
 
@@ -863,7 +871,7 @@ def test_load_health_uses_one_captured_now_for_boundary_normalization(
     assert warnings == ()
     assert health.cleanup_verifiable is True
     assert health.rewrite_required is False
-    assert DriftDateTime.calls == 1
+    assert calls["n"] == 1
 
 
 def test_successfully_recovered_backup_is_cleanup_verifiable(tmp_path):

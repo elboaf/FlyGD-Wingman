@@ -23,6 +23,14 @@ from wingman.evefittings.store import load_fittings, save_fittings
 NOW = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _pinned_store_clock(monkeypatch):
+    """Pin the store's wall clock to NOW (see test_evefittings_store)."""
+    from wingman.evefittings import store
+
+    monkeypatch.setattr(store, "_clock", lambda: NOW)
+
+
 def remote(
     fitting_id: int,
     name: str,
