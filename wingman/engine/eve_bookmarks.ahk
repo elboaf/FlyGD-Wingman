@@ -84,18 +84,32 @@ FileEncoding, UTF-8-RAW
 RootKey := ""
 RootJustFired := False
 LastSigId := ""
-LastFinisherWasAlpha := False
 RootModeActive := False
 ZeroMode := False
 ReadyToIncrement := False
+PendingSlotIsAlpha := False
 
 ; Used slot tracking
 UsedNums := {}
 UsedAlphas := {}
 NextNum := 1
 NextAlpha := 1
-LastUsedNum := ""
-LastUsedAlpha := ""
+
+; WINGMAN: per-process monotonic counter for the debug log (#354).
+; A per-line sequence number lets a replay detect gaps or repeats after
+; a restart, which is itself diagnostic. Initialized once at script start
+; (under #Persistent), so the helper's `global _DebugSeq` reaches it.
+_DebugSeq := 0
+; WINGMAN (#354): the debug log's target path, relative to the process
+; working directory like every other engine file. _DebugLog re-points
+; this ONCE to the alt sibling if the primary append ever fails, so a
+; held primary file (viewer, antivirus scan -- sharing-violation
+; territory) can mute the logger only until the first press after the
+; hold starts, never silently for the rest of a session.
+_DebugLogPath := "eve_bookmarks_debug.log"
+; WINGMAN (#354): the serialized bind table the last RefreshHotkeys pass
+; logged, so the 10-second re-read logs only when the set actually changed.
+_LastBinds := ""
 
 ; WINGMAN: suspend state tracker (#329).
 ; Suspend, Current does not reliably expose the state in all v1 builds,
@@ -153,18 +167,26 @@ GoSub, RefreshHotkeys
 SetTimer, RefreshHotkeys, 10000
 SetTimer, RefreshStatusTab, 2000
 
+; WINGMAN (#354): log process exit. The 10s INI re-read re-registers binds
+; in place and never reloads the process, so a restart here means Wingman
+; re-spawned the engine (enable toggle, app restart, orphan recovery) or
+; the process died. Either resets every sequence global to fresh -- NextNum
+; 1, used slots empty -- and the status file's next readout then disagrees
+; with the bookmarks the user watched it produce. This is the one place a
+; restart can be told apart from a misfire.
+OnExit("_DebugLogExit")
+
 ; Initialize to Home/Zero mode by default
 RootModeActive := True
 RootKey := ""
 ZeroMode := False
 ReadyToIncrement := False
 RootJustFired := False
+PendingSlotIsAlpha := False
 UsedNums := {}
 UsedAlphas := {}
 NextNum := 1
 NextAlpha := 1
-LastUsedNum := ""
-LastUsedAlpha := ""
 
 Return
 
@@ -260,6 +282,162 @@ JsonList(csv) {
     Loop, Parse, csv, `,
         out .= (out = "" ? "" : ",") . """" . JsonEsc(A_LoopField) . """"
     return out
+}
+
+; WINGMAN: structured keybind-press logging (#354).
+;
+; The out-of-sequence bookmark naming (re-used / skipped chain numbers)
+; lives entirely in AHK's sequence state, which Wingman cannot read apart
+; from the status file -- and the status file only carries the *next*
+; counters, not the used-slot sets or the pending-slot family that decide
+; what the next finisher renders and what the next grab commits. So when
+; a finisher produced 42 while the bar predicted 43
+; this was invisible. This helper writes one JSON line per bookmark-module
+; keybind press so the exact state at each event is recoverable after the
+; fact. It is a debug aid only: the write is best-effort and must never
+; change or delay the hotkey action, exactly like the status file.
+;
+; Callers pass all state as arguments; the helper never reads a script
+; global (so AHK v1's undeclared-is-local trap cannot lose a value, and
+; the contract test in test_engine_invariants does not gain a watched
+; global). State is captured BEFORE mutation so the log records intent,
+; not just effect; the caller passes a pre-state JSON string (built at
+; entry, before any mutation) alongside the post-state scalars/objects,
+; the produced result, and one word naming the decision the press took
+; (increment / reuse / cross-family release), so one log line carries the
+; full transition.
+_DebugLog(event, rootKey, lastSigId, ready, lastUsedNum, lastUsedAlpha
+        , nextNum, nextAlpha, usedNums, usedAlphas, isAlpha, finChar, result
+        , preState, detail, decision) {
+    global _DebugSeq, _DebugLogPath
+    _DebugSeq += 1
+    seq := _DebugSeq
+    ts := EpochNow()
+    ; AHK v1 escapes a quote by DOUBLING it (""); the backslash form is a
+    ; JSON-ism and terminates these strings early -- the same reason the
+    ; status file's fields below are written with doubled quotes too.
+    ; The active window title is captured HERE, not passed in: every call
+    ; site then gets it right by construction, and there is no second name
+    ; (a plausible-but-fictional built-in variable name) to get wrong.
+    WinGetTitle, _dbgTitle, A
+    rec := "{""seq"":" . seq
+        . ",""ts"":" . ts
+        . ",""event"":" . ("""" . JsonEsc(event) . """")
+        . ",""title"":" . ("""" . JsonEsc(_dbgTitle) . """")
+        . ",""root"":" . (rootKey = "" ? "null" : ("""" . JsonEsc(rootKey) . """"))
+        . ",""last_sig"":" . (lastSigId = "" ? "null" : ("""" . JsonEsc(lastSigId) . """"))
+        . ",""ready"":" . (ready ? "true" : "false")
+        . ",""last_used_num"":" . (lastUsedNum = "" ? "null" : lastUsedNum)
+        . ",""last_used_alpha"":" . (lastUsedAlpha = "" ? "null" : lastUsedAlpha)
+        . ",""next_num"":" . nextNum
+        . ",""next_alpha"":" . nextAlpha
+        . ",""used_nums"":" . "[" . _DebugMap(usedNums) . "]"
+        . ",""used_alphas"":" . "[" . _DebugMap(usedAlphas) . "]"
+        . ",""is_alpha"":" . (isAlpha ? "true" : "false")
+        . ",""fin_char"":" . (JsonEsc(finChar) = "" ? "null" : ("""" . JsonEsc(finChar) . """"))
+        . ",""result"":" . (JsonEsc(result) = "" ? "null" : ("""" . JsonEsc(result) . """"))
+        . ",""decision"":" . ("""" . JsonEsc(decision) . """")
+        . ",""pre_state"":" . (preState = "" ? "null" : preState)
+        . ",""detail"":" . (detail = "" ? "null" : detail)
+        . "}"
+    ; APPEND directly to the real log -- no temp file: FileMove replaces
+    ; the target, which would keep only the newest line and destroy the
+    ; history a diagnosis needs, and a record written in one FileAppend
+    ; can never be seen torn by a reader. A failed append must never
+    ; block or delay the hotkey -- but the old behavior (silently skip
+    ; and keep going) muted the logger for a whole session in the field:
+    ; one transient holder of the file (a `tail -f`, an antivirus scan;
+    ; AHK's opener trips ERROR_SHARING_VIOLATION where looser openers
+    ; sail through) and every later press logged nothing, with no trace.
+    ; So on failure the helper switches ONCE to a sibling alt file for
+    ; the rest of the session, writes a marker line there naming the
+    ; Win32 error, and lands the very record that triggered the switch.
+    ; Later failures on the alt path still skip per-press -- the retry
+    ; is every press, the switch is once, and the marker explains it.
+    FileAppend, %rec%`n, %_DebugLogPath%
+    if (ErrorLevel) {
+        le := A_LastError
+        if (_DebugLogPath = "eve_bookmarks_debug.log") {
+            _DebugLogPath := "eve_bookmarks_debug_alt.log"
+            marker := "{""note"":""primary debug log unavailable (Win32 error " . le . "); writing to this alt file for the rest of the session"",""abandoned_file"":""eve_bookmarks_debug.log"",""ts"":" . EpochNow() . "}"
+            FileAppend, %marker%`n, %_DebugLogPath%
+            FileAppend, %rec%`n, %_DebugLogPath%
+        }
+    }
+}
+
+; Serialize a UsedNums / UsedAlphas array (e.g. [2,3]) as a compact JSON
+; number array for the debug log. The keys of the AHK object ARE the slot
+; numbers, so iterating the object yields them directly.
+_DebugMap(obj) {
+    out := ""
+    idx := 0
+    ; AHK v1 `for k, v in obj` yields every key (the slot numbers). Order
+    ; is cosmetic for the log; the set of used slots is the point.
+    ; A slot whose value is False is RELEASED, not used: cross-family
+    ; correction clears the key's value without removing it, and logging a
+    ; released slot as used would make a healthy correction read as the
+    ; exact bug being diagnosed.
+    for k, v in obj {
+        if (!v)
+            continue
+        idx += 1
+        if (idx > 1)
+            out .= ","
+        out .= k
+    }
+    return out
+}
+
+; WINGMAN (#354): the process-exit line, registered from the auto-execute
+; section. Its snapshot doubles as a restart marker in the log: a fresh
+; start answers every field empty, so a chain that restarts mid-way shows
+; as this line followed by state that contradicts it.
+_DebugLogExit(ExitReason, ExitCode) {
+    global RootKey, LastSigId, ReadyToIncrement
+    global NextNum, NextAlpha, UsedNums, UsedAlphas
+_DebugLog("exit"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _BuildSnapshot()
+        , ""
+        , "{""reason"":""" . JsonEsc(ExitReason) . """}")
+}
+
+; WINGMAN: serialize the current sequence state as one JSON object, for
+; the pre-state half of a finisher debug log (#354). Reads the globals by
+; name and declares them here, so AHK v1's undeclared-is-local rule cannot
+; turn a read into a local. Built at FireRootFinisher entry, before any
+; mutation, so the log records intent.
+_BuildSnapshot() {
+    global RootKey, LastSigId, ReadyToIncrement, NextNum, NextAlpha, UsedNums, UsedAlphas
+    ; WINGMAN (#354): capture the active window title so a wrong-window
+    ; misfire (a finisher firing against a non-EVE window) is visible in
+    ; the log. A command-assigned name used only inside this function is
+    ; local, so no `global` declaration is needed.
+    WinGetTitle, _snapTitle, A
+    root := (RootKey = "") ? "null" : ("""" . JsonEsc(RootKey) . """")
+    lastsig := (LastSigId = "") ? "null" : ("""" . JsonEsc(LastSigId) . """")
+    ready := (ReadyToIncrement ? "true" : "false")
+    lun := "null" ; LastUsedNum removed by grab-as-commit (#354)
+    lua := "null" ; LastUsedAlpha removed by grab-as-commit (#354)
+    return "{""title"":""" . JsonEsc(_snapTitle) . """,""root"":" . root
+        . ",""last_sig"":" . lastsig . ",""ready"":" . ready
+        . ",""last_used_num"":" . lun . ",""last_used_alpha"":" . lua
+        . ",""next_num"":" . NextNum . ",""next_alpha"":" . NextAlpha
+        . ",""used_nums"":[" . _DebugMap(UsedNums) . "]"
+        . ",""used_alphas"":[" . _DebugMap(UsedAlphas) . "]"
+        . "}"
 }
 
 ; WINGMAN: report whether the script is currently suspended (#329).
@@ -408,6 +586,49 @@ Loop, Parse, EnabledSection, `n, `r
 
 ; Step 5: Reset the hotkey context
 Hotkey, IfWinActive
+
+; WINGMAN (#354): log the bind table so a changed INI that leaves a bind
+; missing (or a window dropping out of the set) is visible. Built as a JSON
+; array of {key,label} plus the enabled-window count and any failed binds.
+_binds := "["
+_hkcount := 0
+for _hk, _lbl in HotkeyLabelMap {
+    _hkcount += 1
+    if (_hkcount > 1)
+        _binds .= ","
+    _binds .= "{""key"":" . ("""" . JsonEsc(_hk) . """")
+        . ",""label"":" . ("""" . JsonEsc(_lbl) . """") . "}"
+}
+_binds .= "]"
+_bindExtras := "{""binds"":" . _binds . ",""bind_count"":" . _hkcount
+        . ",""enabled_windows"":" . RegisteredWindows.Length()
+        . ",""failed_binds"":" . ("""" . JsonEsc(FailedBinds) . """") . "}"
+; WINGMAN (#354): log the bind table, but ONLY when it changed from the
+; last pass -- this label runs on a 10-second timer, and the idle engine
+; must not write to the log on a timer (issue acceptance: writes happen
+; on keybind events, never on a poll). The first pass always logs:
+; startup's bind table is what makes a duplicate chord across two actions
+; visible.
+if (_bindExtras != _LastBinds) {
+    _LastBinds := _bindExtras
+_DebugLog("refresh"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , ""
+        , _bindExtras)
+}
+
 Return
 
 ; WINGMAN: every Hotkey ... On UseErrorLevel in the author's script
@@ -469,72 +690,36 @@ SafeCtrl(key) {
 }
 
 FireRootFinisher(finChar, isAlpha) {
-    global RootKey, RootJustFired, LastSigId, LastFinisherWasAlpha
+    global RootKey, LastSigId
     global UsedNums, UsedAlphas, NextNum, NextAlpha
-    global ReadyToIncrement, LastUsedNum, LastUsedAlpha
+    global ReadyToIncrement, PendingSlotIsAlpha
 
-    ; Cross-family correction. The first finisher after a Grab Sig
-    ; reserves a slot in ITS family -- a number for C1..C6/C13, a letter
-    ; for HS/LS/NS -- and a second finisher in the SAME family is the
-    ; correct-in-place below: it reuses LastUsedNum/LastUsedAlpha and
-    ; consumes nothing. But a second finisher in the OTHER family
-    ; replaces the bookmark outright -- the pasted key moves from
-    ; "1-XXX 1" to "1A-XXX H" -- so the superseded family's reservation
-    ; has to be released and the new family's slot properly consumed,
-    ; or the chain number stays incremented by a finisher that is no
-    ; longer on any bookmark. Repro before this block: root 1, Grab Sig,
-    ; C1, HS left the counter at 12 instead of 11 -- the C1 slot was
-    ; still marked used even though the 1-key bookmark no longer exists.
-    ; LastFinisherWasAlpha was recorded for exactly this decision and
-    ; was read by nothing until this block existed.
-    ;
-    ; The LastUsed guard keeps a fresh Set Root (both LastUsed empty,
-    ; nothing reserved yet) on the plain correct-in-place path below.
-    if (!ReadyToIncrement && LastFinisherWasAlpha != isAlpha
-            && LastUsedNum . LastUsedAlpha != "") {
-        if (LastFinisherWasAlpha) {
-            UsedAlphas[LastUsedAlpha] := False
-            NextAlpha := 1
-            FindNextAlpha()
-            LastUsedAlpha := ""
-        } else {
-            UsedNums[LastUsedNum] := False
-            NextNum := 1
-            FindNextNum()
-            LastUsedNum := ""
-        }
-        ; The new family now consumes a fresh slot through the normal
-        ; path below, exactly as if it were the first finisher.
-        ReadyToIncrement := True
-    }
+    ; WINGMAN (#354): capture the pre-mutation state once, here before any
+    ; branch runs. The exit log below reuses this snapshot as its pre_state
+    ; and names the decision taken, so one line per press carries the whole
+    ; transition (issue acceptance: exactly one log line per keybind press).
+    _preSnap := _BuildSnapshot()
+    _decision := "entry"
 
-    if (isAlpha) {
-        if (ReadyToIncrement) {
-            ; Use next available and mark as used
-            SysKey := BuildSystemKey(RootKey, NextAlpha, True)
-            UsedAlphas[NextAlpha] := True
-            LastUsedAlpha := NextAlpha
-            FindNextAlpha()
-        } else {
-            ; Correct-in-place: reuse last used alpha
-            if (LastUsedAlpha = "")
-                LastUsedAlpha := NextAlpha
-            SysKey := BuildSystemKey(RootKey, LastUsedAlpha, True)
-        }
-    } else {
-        if (ReadyToIncrement) {
-            ; Use next available and mark as used
-            SysKey := BuildSystemKey(RootKey, NextNum, False)
-            UsedNums[NextNum] := True
-            LastUsedNum := NextNum
-            FindNextNum()
-        } else {
-            ; Correct-in-place: reuse last used number
-            if (LastUsedNum = "")
-                LastUsedNum := NextNum
-            SysKey := BuildSystemKey(RootKey, LastUsedNum, False)
-        }
-    }
+    ; WINGMAN: the grab-as-commit model. A finisher never consumes its
+    ; slot. It renders the first free slot of its family, and the NEXT
+    ; Grab Sig commits that slot (marks it used, advances the counter)
+    ; after its own copy succeeds. Every finisher decision is therefore
+    ; "render the pending slot": repeated finishers -- including switches
+    ; between the number family (C1..C6/C13) and the letter family
+    ; (HS/LS/NS) -- are plain edits that re-render the still-free slot
+    ; and overwrite the pending record, so a superseded finisher can
+    ; never leave a consumed slot behind. The old consume-at-finisher
+    ; design needed the cross-family release block plus reuse tracking
+    ; (LastUsedNum/LastUsedAlpha/LastFinisherWasAlpha); all of that is
+    ; gone -- a reservation that is never consumed leaves nothing to
+    ; release, and a slot that is only consumed at grab cannot collide.
+    ; This also fixes the field-reported sequence bug (#354 logs,
+    ; 2026-11-14): Grab > Set Root > finisher > Grab > finisher produced
+    ; the same chain number twice, because Set Root reset the old
+    ; ready flag (keeping the sig) and the reuse path advanced nothing.
+    _decision := isAlpha ? "render_alpha_slot" : "render_num_slot"
+    SysKey := BuildSystemKey(RootKey, isAlpha ? NextAlpha : NextNum, isAlpha)
 
     Result := SysKey . LastSigId . " " . finChar
     StringUpper, Result, Result
@@ -549,9 +734,28 @@ FireRootFinisher(finChar, isAlpha) {
     Sleep 50
     SafeCtrl("v")
 
-    ReadyToIncrement     := False
-    RootJustFired        := True
-    LastFinisherWasAlpha := isAlpha
+    ReadyToIncrement    := True
+    PendingSlotIsAlpha  := isAlpha
+
+    ; WINGMAN (#354): log the produced Result and post-mutation state,
+    ; with the decision taken. pre_state is the snapshot captured at entry,
+    ; before any branch ran, so this one line carries the whole transition.
+_DebugLog("fire"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , isAlpha
+        , finChar
+        , Result
+        , _preSnap
+        , ""
+        , _decision)
 }
 
 GetFirstField(line) {
@@ -714,6 +918,26 @@ DoQ:
 ; the root: a failed Grab Sig took root J214811 and produced sig "-J21",
 ; which FireRootFinisher then wrote into real bookmarks while the status bar
 ; showed it like any ordinary signature.
+; WINGMAN (#354): snapshot BEFORE the clipboard is cleared, then log the
+; press. The lines below carry the same snapshot as their pre_state, so
+; the copy's outcome lands as a transition, not an isolated state.
+_grabPre := _BuildSnapshot()
+_DebugLog("grab"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _grabPre
+        , ""
+        , "")
 Clipboard := ""
 SafeCtrl("c")
 Sleep 100
@@ -721,14 +945,83 @@ ClipWait, 2
 if (ErrorLevel) {
     ToolTip, Grab Sig failed - nothing was copied
     SetTimer, RemoveTooltip, -1500
+    ; WINGMAN (#354): record the failed copy. The copy failed, so the
+    ; sequence state below is whatever the previous operation left -- a
+    ; failed Grab Sig changes none of it (the sig assignment at grab_ok
+    ; never runs) -- so these pass the live globals, and the decision
+    ; column names the failure instead of a state transition that did
+    ; not happen. pre_state is the state captured at entry, before the
+    ; clipboard was cleared.
+    _DebugLog("grab_fail"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _grabPre
+        , ""
+        , "grab_failed_no_new_sig")
     Return
 }
 ClipSaved := Clipboard
 ClipTrim := SubStr(ClipSaved, 1, 3)
 Clipboard := "-" . ClipTrim . " "
 LastSigId := "-" . ClipTrim
-ReadyToIncrement := True
+; WINGMAN: grab-as-commit. This is the sequence's ONLY commit point: the
+; previous finisher rendered a slot but left it free (PendingSlotIsAlpha
+; says which family it was in); a successful copy commits it now -- mark
+; it used and advance to the first free slot -- BEFORE capturing the new
+; sig. ReadyToIncrement then arms the NEXT finisher's select-all, so the
+; first render after a grab replaces the field's contents and every
+; later finisher re-render (an edit) overwrites cleanly; without it the
+; select-all keyed on the old ready flag and the first render after this
+; change would append into stale text. A failed copy lands in the
+; grab_fail branch above and commits nothing, so the pending slot stays
+; pending. The buddy repro (#354, 2026-11-14) -- Grab > Set Root >
+; finisher > Grab > finisher yielding the same chain number twice -- is
+; closed by this: the first finisher's slot is committed HERE, on the
+; second grab, so the second render starts from the advanced counter.
+; A grab with nothing pending commits nothing (both guards false).
+if (ReadyToIncrement) {
+    if (PendingSlotIsAlpha) {
+        UsedAlphas[NextAlpha] := True
+        FindNextAlpha()
+    } else {
+        UsedNums[NextNum] := True
+        FindNextNum()
+    }
+}
+ReadyToIncrement := False
 RootJustFired := False
+; WINGMAN (#354): the commit ran above (a pending slot, if any, is now
+; consumed and the counter advanced), so ready reports false -- nothing
+; is pending until the next finisher renders a slot. The raw clipboard
+; is logged beside the trimmed sig: a short or stale read is exactly
+; what raw text shows and a trimmed sig conceals.
+_DebugLog("grab_ok"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _grabPre
+        , "{""raw_clip"":""" . JsonEsc(ClipSaved)
+        . """,""sig_len"":" . StrLen(ClipTrim) . "}"
+        , "")
 Return
 
 DoSemi:
@@ -737,18 +1030,19 @@ SafeCtrl("c")
 Sleep 100
 ClipWait, 2, 1
 ClipSaved := Clipboard
+; WINGMAN (#354): snapshot BEFORE the reset below consumes the state --
+; this is the pre-state every setroot_* line reports.
+_setPre := _BuildSnapshot()
 RootKey              := ""
 RootJustFired        := False
-LastFinisherWasAlpha := False
 RootModeActive       := False
 ZeroMode             := False
 ReadyToIncrement     := False
+PendingSlotIsAlpha   := False
 UsedNums             := {}
 UsedAlphas           := {}
 NextNum              := 1
 NextAlpha            := 1
-LastUsedNum          := ""
-LastUsedAlpha        := ""
 PrimeJCode           := ""
 PrimeFlags           := ""
 PrimeEvent           := ""
@@ -756,6 +1050,26 @@ PrimeCaptured        := 0
 
 if (ClipSaved = "") {
     RootModeActive := True
+    ; WINGMAN (#354): log the empty-clipboard exit (home mode). The reset
+    ; above consumed the sequence state, but LastSigId is deliberately NOT
+    ; in that reset list (DoSemi reuses it), so it survives -- report the
+    ; survivor, not a blank; decision names why the state is empty.
+_DebugLog("setroot_home"
+        , ""
+        , LastSigId
+        , False
+        , ""
+        , ""
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _setPre
+        , ""
+        , "setroot_root_mode_reset")
     Return
 }
 ValidCount := CountValidBookmarkLines(ClipSaved)
@@ -823,6 +1137,26 @@ if (!RootModeActive) {
         ZeroMode       := False
         Clipboard      := RootKey
     }
+    ; WINGMAN (#354): log the bare-prefix exit -- including the case where
+    ; no hyphen existed and root mode silently did NOT engage ("active"
+    ; false), which is invisible everywhere else. LastSigId survives the
+    ; reset above (DoSemi reuses it), so it is reported, not blanked.
+_DebugLog("setroot_bare"
+        , RootKey
+        , LastSigId
+        , False
+        , ""
+        , ""
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _setPre
+        , "{""branch"":""bare_prefix"",""active"":" . (RootModeActive ? "true" : "false") . "}"
+        , "setroot_root_mode_reset")
     Return
 }
 Loop, Parse, ClipSaved, `n, `r
@@ -858,9 +1192,49 @@ Loop, Parse, ClipSaved, `n, `r
 FindNextNum()
 FindNextAlpha()
 Clipboard := RootKey
+; WINGMAN (#354): log the parsed Set Root outcome -- which branch matched,
+; the reconstructed UsedNums/UsedAlphas and the computed next counters. The
+; sig this Set Root replaced and the slots it seeded are the exact inputs
+; the next finisher's reuse-vs-increment decision reads.
+_DebugLog("setroot_parsed"
+        , RootKey
+        , LastSigId
+        , False
+        , ""
+        , ""
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , _setPre
+        , "{""branch"":""" . (ZeroMode ? """zero""" : """parsed""") 
+        . ",""valid_count"":" . ValidCount . "}"
+        , "setroot_root_mode_reset")
 Return
 
 DoConvertScout:
+; WINGMAN (#354): Convert Scout touches no sequence state, so this line is
+; the whole of what the press can contribute: that it happened, in which
+; window, and what came of the conversion below.
+_DebugLog("convert"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , ""
+        , "convert_press")
 ; Read current clipboard
 ClipSaved := ClipboardAll
 Clipboard := ""
@@ -871,6 +1245,22 @@ if (ErrorLevel) {
     ClipSaved := ""
     ToolTip, Failed to copy clipboard content
     SetTimer, RemoveTooltip, -1500
+_DebugLog("convert_fail"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , ""
+        , "")
     Return
 }
 
@@ -932,6 +1322,22 @@ OutputLines := RegExReplace(OutputLines, "`n$")
 if (OutputLines = "") {
     ToolTip, No EvE-Scout bookmarks found in clipboard
     SetTimer, RemoveTooltip, -1500
+_DebugLog("convert_empty"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , ""
+        , "")
     Return
 }
 
@@ -939,9 +1345,47 @@ if (OutputLines = "") {
 Clipboard := OutputLines
 ToolTip, Converted %ConvertedCount% EvE-Scout bookmarks to probe format
 SetTimer, RemoveTooltip, -2000
+_DebugLog("convert_ok"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""converted"":" . ConvertedCount . "}"
+        , "")
 Return
 
 DoE:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoE" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 NewSuffix := ""
 NewE := 0
 NewSlash := 0
@@ -953,6 +1397,28 @@ GoSub, FormatClipAndPaste
 Return
 
 DoY:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoY" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FinChar := GetKeyState("CapsLock", "T") ? "h" : "H"
     FireRootFinisher(FinChar, True)
@@ -969,6 +1435,28 @@ if (RootModeActive) {
 Return
 
 DoO:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoO" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("13", False)
 } else {
@@ -984,6 +1472,28 @@ if (RootModeActive) {
 Return
 
 DoP:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoP" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FinChar := GetKeyState("CapsLock", "T") ? "l" : "L"
     FireRootFinisher(FinChar, True)
@@ -1000,6 +1510,28 @@ if (RootModeActive) {
 Return
 
 DoDot:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoDot" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FinChar := GetKeyState("CapsLock", "T") ? "n" : "N"
     FireRootFinisher(FinChar, True)
@@ -1016,6 +1548,28 @@ if (RootModeActive) {
 Return
 
 DoS:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoS" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 GoSub, ReadField
 StringUpper, ClipUpper, ClipRaw
 NewSuffix := ""
@@ -1027,6 +1581,28 @@ GoSub, FormatClipAndPaste
 Return
 
 DoC:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoC" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 GoSub, ReadField
 StringUpper, ClipUpper, ClipRaw
 NewSuffix := ""
@@ -1038,6 +1614,28 @@ GoSub, FormatClipAndPaste
 Return
 
 Do1:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do1" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("1", False)
 } else {
@@ -1053,6 +1651,28 @@ if (RootModeActive) {
 Return
 
 Do2:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do2" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("2", False)
 } else {
@@ -1068,6 +1688,28 @@ if (RootModeActive) {
 Return
 
 Do3:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do3" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("3", False)
 } else {
@@ -1083,6 +1725,28 @@ if (RootModeActive) {
 Return
 
 Do4:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do4" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("4", False)
 } else {
@@ -1098,6 +1762,28 @@ if (RootModeActive) {
 Return
 
 Do5:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do5" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("5", False)
 } else {
@@ -1113,6 +1799,28 @@ if (RootModeActive) {
 Return
 
 Do6:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "Do6" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 if (RootModeActive) {
     FireRootFinisher("6", False)
 } else {
@@ -1128,6 +1836,28 @@ if (RootModeActive) {
 Return
 
 DoQuote:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoQuote" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 GoSub, ReadField
 StringUpper, ClipUpper, ClipRaw
 NewSuffix := ""
@@ -1139,6 +1869,28 @@ GoSub, FormatClipAndPaste
 Return
 
 DoComma:
+; WINGMAN (#354): log the press with the mode it landed in. A root
+; finisher routes to FireRootFinisher, which logs its own decision
+; line with the pre-state; bare formatting cannot touch sequence
+; state, so this line is all the record this press gets.
+_DebugLog("press"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""bind"":" . ("""" . "DoComma" . """")
+        . ",""root_mode"":" . (RootModeActive ? """true""" : """false""")
+        . ",""suspend"":" . ("""" . SuspendState() . """") . "}"
+        , "")
 GoSub, ReadField
 StringUpper, ClipUpper, ClipRaw
 NewSuffix := ""
@@ -1168,6 +1920,23 @@ Return
 KB_SuspendToggle:
 Suspend
 _SuspendState := (SuspendState() = "On") ? "Off" : "On"
+; WINGMAN (#354): log the suspend transition.
+_DebugLog("suspend"
+        , RootKey
+        , LastSigId
+        , ReadyToIncrement
+        , 0
+        , 0
+        , NextNum
+        , NextAlpha
+        , UsedNums
+        , UsedAlphas
+        , False
+        , ""
+        , ""
+        , ""
+        , "{""suspended_after"":""" . _SuspendState . """}"
+        , "")
 GoSub, RefreshStatusTab
 Return
 
