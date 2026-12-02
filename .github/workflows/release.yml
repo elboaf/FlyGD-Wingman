@@ -110,7 +110,12 @@ jobs:
           files: dist/FlyGD-Wingman-Setup-*.exe
           # The OAuth app is PUBLISHED (production) and Google-verified,
           # so anyone can sign in with no warning interstitial.
-          prerelease: false
+          # Debug tags (vX.Y.Z+debugN) MUST ship as prereleases: the
+          # updater reads GitHub's releases/latest, which skips them, so a
+          # full debug release shadows the stable channel and stalls every
+          # user's auto-update (v5.14.2+debug2 did exactly that). Expression
+          # syntax, not a literal, so normal tags keep prerelease: false.
+          prerelease: ${{ contains(github.ref_name, '+debug') }}
           # Until this line, a release body was the static blurb below and
           # nothing else: the notes never said what changed in the version
           # being downloaded. GitHub builds the list from the titles of the
